@@ -1,0 +1,195 @@
+name: build
+
+# Build a static musl/Alpine jbmc binary and publish it (plus its SHA-256) as
+# assets of a GitHub release. bmc4j's bundled-engine pipeline then FETCHES and
+# SHA-256-verifies that asset like every other platform, instead of compiling
+# CBMC from source on every CI run.
+#
+# This is workflow_dispatch only: a jbmc build is a ~15-minute C++ compile that
+# we run deliberately, once per CBMC bump, not on every push.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cbmc_ref:
+        description: 'CBMC git commit to build (must be the immutable SHA the target tag points to)'
+        default: '0656298e0d023347862ada3da078c0447943f761'
+      cbmc_version:
+        description: 'CBMC version string the built jbmc must report (asserted in the smoke test)'
+        default: '6.9.0'
+      release_tag:
+        description: 'GitHub release tag to create/update with the built assets'
+        default: 'cbmc-6.9.0-musl-r1'
+
+permissions:
+  contents: write   # create the release + upload assets
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: alpine:3.20
+    timeout-minutes: 90
+    env:
+      CBMC_REF: ${{ inputs.cbmc_ref }}
+      CBMC_VERSION: ${{ inputs.cbmc_version }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      JAVA_HOME: /usr/lib/jvm/java-21-openjdk
+    steps:
+      # build-base = gcc/g++/make + musl static libs; flex/bison build CBMC's
+      # parsers; perl/patch/file are CBMC build-time helpers (the `library`
+      # target shells out to them, and a missing one is the classic Error 127);
+      # git fetches the pinned commit (the Makefile needs a real checkout, not a
+      # tarball); openjdk21 compiles the smoke class and supplies `jar`; tar
+      # packs the asset; github-cli + jq cut the release.
+      - name: Install toolchain (apk)
+        run: |
+          set -eu
+          apk add --no-cache \
+            build-base flex bison git curl perl patch file bash tar \
+            openjdk21 github-cli jq libstdc++
+
+      # actions/checkout pulls glibc node helpers that won't run in this alpine
+      # container reliably; clone the CBMC source by hand instead. We only need
+      # this repo's checkout for nothing (the build is self-contained), so skip it.
+      - name: Clone CBMC at the pinned commit
+        run: |
+          set -eu
+          echo "Cloning CBMC and checking out $CBMC_REF"
+          # Shallow fetch of exactly the pinned commit, then assert HEAD == it:
+          # the commit SHA is the integrity anchor (git objects are content-addressed).
+          git init -q cbmc-src
+          git -C cbmc-src remote add origin https://github.com/diffblue/cbmc.git
+          git -C cbmc-src fetch -q --depth 1 origin "$CBMC_REF"
+          git -C cbmc-src checkout -q "$CBMC_REF"
+          head="$(git -C cbmc-src rev-parse HEAD)"
+          if [ "$head" != "$CBMC_REF" ]; then
+            echo "::error::CBMC checkout HEAD $head != pinned $CBMC_REF"; exit 1
+          fi
+          # Guarantee the java_bytecode `library` target stays a no-op: it builds
+          # core-models.jar from this submodule with Maven+JDK8 *iff the dir exists*
+          # (`if [ -d ../../lib/java-models-library ]`). We don't build the model jar
+          # here (bmc4j reuses the architecture-independent core-models.jar from the
+          # integrity-pinned glibc .deb), and pulling Maven into the musl toolchain
+          # just to discard the result was the original `Error 127` (mvn not found).
+          # Removing the submodule dir makes `library` a clean no-op.
+          rm -rf cbmc-src/lib/java-models-library
+
+      - name: Build static musl jbmc
+        run: |
+          set -eu
+          cd cbmc-src
+          jobs="$(nproc 2>/dev/null || echo 2)"
+          # Fetch the SAT backend, then build jbmc. There is NO `jbmc` target
+          # (`make jbmc` is a no-op); jbmc is produced by `jbmc.dir`, which pulls in
+          # java_bytecode.dir + cprover.dir. LINKFLAGS=-static yields a fully static
+          # musl binary with no apk runtime dependencies.
+          make -C src minisat2-download
+          make -C jbmc/src LINKFLAGS=-static -j "$jobs" jbmc.dir
+          test -f jbmc/src/jbmc/jbmc || { echo "::error::jbmc was not produced"; exit 1; }
+          file jbmc/src/jbmc/jbmc
+
+      # Reuse the architecture-independent core-models.jar from the integrity-pinned
+      # glibc .deb (same asset + digest bmc-engine-linux-x64 uses). It's pure JVM
+      # bytecode, byte-for-byte identical across platforms.
+      - name: Fetch core-models.jar from the glibc .deb
+        env:
+          DEB: ubuntu-24.04-cbmc-6.9.0-Linux.deb
+          DEB_SHA256: 3de313799ec2afc0154dad0e9d72db25d55aab007fa4652bf237626b808ca932
+        run: |
+          set -eu
+          apk add --no-cache dpkg
+          url="https://github.com/diffblue/cbmc/releases/download/cbmc-${CBMC_VERSION}/${DEB}"
+          echo "Downloading $url"
+          curl -fsSL -o "$DEB" "$url"
+          actual="$(sha256sum "$DEB" | awk '{print $1}')"
+          if [ "$actual" != "$DEB_SHA256" ]; then
+            echo "::error::deb checksum mismatch: expected $DEB_SHA256 got $actual"; exit 1
+          fi
+          dpkg-deb -x "$DEB" deb-extracted
+          cp deb-extracted/usr/lib/core-models.jar core-models.jar
+          test -f core-models.jar
+
+      # Run the freshly built musl jbmc on a freshly compiled trivial class and
+      # assert it proves the assertion. This runs natively in the alpine container,
+      # so it exercises the static musl binary on the real musl C library.
+      - name: Smoke-test the built jbmc
+        run: |
+          set -eu
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bin="$(pwd)/cbmc-src/jbmc/src/jbmc/jbmc"
+          chmod +x "$bin"
+          ver="$("$bin" --version)"
+          echo "jbmc --version => $ver"
+          echo "$ver" | grep -q "$CBMC_VERSION" \
+            || { echo "::error::expected jbmc version $CBMC_VERSION, got: $ver"; exit 1; }
+
+          work="$(mktemp -d)"
+          cat > "$work/Smoke.java" <<'EOF'
+          public class Smoke {
+            static int dbl(int x) { return x + x; }
+            public static void main(String[] a) {
+              int x = a.length;
+              assert dbl(x) == 2 * x;
+            }
+          }
+          EOF
+          (cd "$work" && javac Smoke.java)
+          out="$("$bin" Smoke --classpath "$work:$(pwd)/core-models.jar" \
+                  --function Smoke.main 2>&1 || true)"
+          echo "$out"
+          echo "$out" | grep -q "VERIFICATION SUCCESSFUL" \
+            || { echo "::error::built jbmc did not prove the smoke assertion"; exit 1; }
+
+      # Package bin/jbmc + lib/core-models.jar in the exact layout bmc4j's runtime
+      # extractor expects (jbmc/<platform>/{bin,lib}), then compute the SHA-256
+      # bmc4j will pin.
+      - name: Package the engine tarball
+        id: pkg
+        run: |
+          set -eu
+          plat="linux-x64-musl"
+          name="jbmc-${CBMC_VERSION}-${plat}.tar.gz"
+          stage="stage/jbmc/${plat}"
+          mkdir -p "$stage/bin" "$stage/lib"
+          cp cbmc-src/jbmc/src/jbmc/jbmc "$stage/bin/jbmc"
+          cp core-models.jar "$stage/lib/core-models.jar"
+          chmod +x "$stage/bin/jbmc"
+          tar -C stage -czf "$name" "jbmc/${plat}"
+          sha="$(sha256sum "$name" | awk '{print $1}')"
+          printf '%s  %s\n' "$sha" "$name" > "${name}.sha256"
+          echo "Built $name"
+          echo "sha256: $sha"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.pkg.outputs.name }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -eu
+          # github-cli in the container has no repo context; point it at this repo.
+          export GH_REPO="${GITHUB_REPOSITORY}"
+          notes="$(mktemp)"
+          {
+            echo "Static musl/Alpine x64 build of jbmc for bmc4j's bundled engine."
+            echo
+            echo "- CBMC commit: \`${CBMC_REF}\` (reports version ${CBMC_VERSION})"
+            echo "- Built statically (\`LINKFLAGS=-static\`) in \`alpine:3.20\`; no apk runtime deps."
+            echo "- Smoke-tested in-job: ran on a freshly compiled class -> VERIFICATION SUCCESSFUL."
+            echo "- \`core-models.jar\` reused verbatim from the integrity-pinned glibc .deb."
+            echo
+            echo "Asset \`${NAME}\` SHA-256 (pin this in bmc4j's engine-jars.yml):"
+            echo
+            echo "    ${SHA256}"
+          } > "$notes"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG exists; uploading/clobbering assets"
+            gh release upload "$RELEASE_TAG" "$NAME" "${NAME}.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$NAME" "${NAME}.sha256" \
+              --title "jbmc ${CBMC_VERSION} musl (${RELEASE_TAG})" \
+              --notes-file "$notes"
+          fi
