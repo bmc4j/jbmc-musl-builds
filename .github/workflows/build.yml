@@ -71,8 +71,11 @@ jobs:
           # here (bmc4j reuses the architecture-independent core-models.jar from the
           # integrity-pinned glibc .deb), and pulling Maven into the musl toolchain
           # just to discard the result was the original `Error 127` (mvn not found).
-          # Removing the submodule dir makes `library` a clean no-op.
-          rm -rf cbmc-src/lib/java-models-library
+          # Removing the submodule dir makes `library` a clean no-op. NOTE the
+          # Makefile's `../../lib` resolves from jbmc/src/java_bytecode to
+          # jbmc/lib (NOT the repo-root lib/) — and git materialises the
+          # uninitialised submodule as an empty dir, which still passes `[ -d ]`.
+          rm -rf cbmc-src/jbmc/lib/java-models-library
 
       - name: Build static musl jbmc
         run: |
